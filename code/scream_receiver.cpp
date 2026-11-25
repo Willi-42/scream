@@ -13,6 +13,9 @@
 #include <unistd.h>
 #include <pthread.h>
 #include <atomic>
+#include <stdint.h>
+#include <stdio.h>
+#include <time.h>
 using namespace std;
 
 #define BIND bind
@@ -112,6 +115,41 @@ void parseRtp(unsigned char* buf, uint16_t* seqNr, uint32_t* timeStamp) {
 	memcpy(&rawTs, buf + 4, 4);
 	*seqNr = ntohs(rawSeq);
 	*timeStamp = ntohl(rawTs);
+}
+
+int64_t unwrapRtpSequence(uint16_t sequenceNumber) {
+	static bool initialized = false;
+	static int64_t lastUnwrapped = 0;
+	if (!initialized) {
+		initialized = true;
+		lastUnwrapped = sequenceNumber;
+		return lastUnwrapped;
+	}
+
+	uint16_t lastWrapped = (uint16_t)lastUnwrapped;
+	uint16_t wrappedDelta = sequenceNumber - lastWrapped;
+	int64_t delta = wrappedDelta;
+	bool isNewer = wrappedDelta == 32768
+		? sequenceNumber > lastWrapped
+		: wrappedDelta < 32768;
+	if (!isNewer && delta > 0 && lastUnwrapped + delta - 65536 >= 0)
+		delta -= 65536;
+	lastUnwrapped += delta;
+	return lastUnwrapped;
+}
+
+void logRtpToPtsMapping(uint16_t sequenceNumber, int64_t unwrappedSequenceNumber,
+	uint32_t rtpTimestamp, uint32_t pts, uint32_t ssrc) {
+	struct timeval now;
+	gettimeofday(&now, NULL);
+	struct tm utc;
+	gmtime_r(&now.tv_sec, &utc);
+	char timestamp[32];
+	strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%S", &utc);
+	fprintf(stderr,
+		"{\"time\":\"%s.%06ldZ\",\"level\":\"INFO\",\"msg\":\"rtp to pts mapping\",\"rtp-timestamp\":%u,\"sequence-number\":%u,\"unwrapped-sequence-number\":%lld,\"pts\":%u,\"ssrc\":%u}\n",
+		timestamp, (long)now.tv_usec, rtpTimestamp, sequenceNumber,
+		(long long)unwrappedSequenceNumber, pts, ssrc);
 }
 
 uint16_t lastFbSn = 0;
@@ -574,6 +612,7 @@ int main(int argc, char* argv[])
 				uint16_t seqNr;
 				uint32_t ts;
 				parseRtp(buf, &seqNr, &ts);
+				logRtpToPtsMapping(seqNr, unwrapRtpSequence(seqNr), ts, ts, SSRC);
 				bool isMark = (buf[1] & 0x80) != 0;
 				uint16_t diff = seqNr - lastSn;
 				if (diff > 1) {
